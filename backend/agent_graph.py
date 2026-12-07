@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Dict, List, Literal, TypedDict
 
 from backend.config import get_settings
@@ -34,6 +35,7 @@ class AgentState(TypedDict):
     output_email: str
     current_node: str
     law_context: str
+    unconfirmed_count: int
     related_laws: List[Dict[str, Any]]
     retrieved_chunks: List[Dict[str, Any]]
 
@@ -106,33 +108,23 @@ class LegalScreeningPipeline:
     def _screen_issues_rules(self, masked: str) -> List[Dict[str, Any]]:
         detected_issues: List[Dict[str, Any]] = []
 
-        if "지식재산권" in masked or "특허권" in masked:
-            if "일방" in masked or "귀속한다" in masked or "이전한다" in masked:
-                detected_issues.append({
-                    "id": "ISSUE_IP",
-                    "title": "지식재산권 일방적 귀속 리스크",
-                    "clause_text": "본 계약 하에 개발되는 모든 지식재산권은 [COMPANY_A]에게 전적으로 귀속된다.",
-                    "risk_level": "HIGH",
-                    "description": "수급사업자가 개발한 고유 기술이나 공동 개발 결과물에 대한 권리를 일방적으로 원사업자에게 독점 귀속시키는 조항입니다.",
-                })
-
-        if "지체상금" in masked or "지연" in masked:
-            detected_issues.append({
-                "id": "ISSUE_DELAY",
-                "title": "과도한 지체상금율 적용 리스크",
-                "clause_text": "납품 지체 시 매 1일당 총 계약금액의 3/1000(0.3%)에 해당하는 지체상금을 지불한다.",
-                "risk_level": "MEDIUM",
-                "description": "통상적인 지체상금률 대비 지나치게 높은 지체상금율이 설정되어 과도한 손해배상 부담을 질 수 있습니다.",
-            })
-
-        if "손해배상" in masked and "한도" not in masked:
-            detected_issues.append({
-                "id": "ISSUE_LIABILITY",
-                "title": "책임 한도 무제한 리스크",
-                "clause_text": "을은 계약 불이행으로 인해 발생한 모든 손해를 배상할 책임을 진다.",
-                "risk_level": "MEDIUM",
-                "description": "손해배상 책임 한도가 설정되어 있지 않아 막대한 배상 책임을 질 위험이 있습니다.",
-            })
+        clauses = re.split(r"(?m)(?=^제\s*\d+\s*조)", masked)
+        rules = [
+            ("ISSUE_IP", "지식재산권 귀속 범위 확인", "HIGH",
+             lambda line: any(k in line for k in ("지식재산권", "특허권")) and any(k in line for k in ("일방", "귀속", "이전")),
+             "기존 기술과 새 결과물의 권리 귀속 범위를 확인하세요."),
+            ("ISSUE_DELAY", "납품 지연 책임 확인", "MEDIUM",
+             lambda line: "지체상금" in line or "지연" in line,
+             "지연의 귀책 사유, 적용 요율과 상한을 확인하세요."),
+            ("ISSUE_LIABILITY", "손해배상 한도 확인", "MEDIUM",
+             lambda line: "손해배상" in line and "한도" not in masked,
+             "다른 조항이나 별지에 책임 제한이 있는지 확인하세요."),
+        ]
+        for issue_id, title, level, matches, description in rules:
+            quote = next((clause.strip() for clause in clauses if matches(clause)), "")
+            if quote:
+                detected_issues.append(dict(id=issue_id, title=title, risk_level=level,
+                                            clause_text=quote, description=description))
 
         return detected_issues
 
@@ -162,6 +154,9 @@ class LegalScreeningPipeline:
                 "risk_level": level,
                 "description": str(item.get("description", "")),
             }
+            if not entry["clause_text"].strip() or entry["clause_text"] not in masked:
+                entry["clause_text"] = ""
+                entry["description"] = "원문 인용 확인 필요. " + entry["description"]
             if item.get("legal_reference"):
                 entry["legal_reference"] = str(item["legal_reference"])
             normalized.append(entry)
@@ -184,6 +179,11 @@ class LegalScreeningPipeline:
             logger.info("[Node: Screener] rules mode (LLM disabled)")
             state["issues"] = self._screen_issues_rules(masked)
 
+        supported = [issue for issue in state["issues"] if issue["clause_text"]]
+        state["unconfirmed_count"] = len(state["issues"]) - len(supported)
+        if state["issues"] and not supported:
+            raise ValueError("검토 결과의 원문 인용을 확인할 수 없습니다. 원문 대조 후 다시 검토하세요.")
+        state["issues"] = supported
         state["current_node"] = "screener"
         return state
 
@@ -335,6 +335,8 @@ class LegalScreeningPipeline:
             state["final_report"] = report
             state["email_draft"] = email
 
+        if count := state.get("unconfirmed_count"):
+            state["final_report"] += f"\n\n원문 인용을 확인하지 못한 {count}건은 검토를 보류했습니다."
         state["current_node"] = "generator"
         return state
 

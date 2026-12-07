@@ -14,6 +14,18 @@ Deepgle Legal의 데이터 수집·정리와 프론트엔드·백엔드 개발�
 
 [주요 작업과 관련 코드](docs/CONTRIBUTIONS.md)
 
+## 수급사용 IT 외주계약 검토 스킬
+
+로컬 Python 실행이 가능한 에이전트에서 [스킬 안내](skills/deep-legal/SKILL.md)를 열고 “이 스킬로 지정한 로컬 파일을 수급사 관점에서 검토해 줘”라고 요청한다. PDF 처리에는 Python 패키지 `pypdf`가 필요하다. 이름·회사명 자동 마스킹은 일부 형식만 인식하므로 민감 문서에는 직접 익명화한 사본을 사용한다.
+
+[가상 계약서](skills/deep-legal/examples/sample.txt)와 [기대 보고서](skills/deep-legal/examples/report.md)로 먼저 시험할 수 있다. 스킬에서 사용하는 파일 추출 명령은 다음과 같다.
+
+```bash
+python3 skills/deep-legal/scripts/review.py extract skills/deep-legal/examples/sample.txt
+```
+
+형식별 테스트는 `pypdf`, `python-docx`, `reportlab`을 설치한 환경에서 `python3 -m unittest discover -s skill-tests`로 실행한다.
+
 ## 요구 사항
 
 - Node.js 18+

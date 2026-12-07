@@ -40,3 +40,5 @@ __pycache__/
 # Environment secrets
 .env
 
+# 로컬 검증용 가상환경·계약서·작업 기록
+/work/
