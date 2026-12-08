@@ -1,51 +1,50 @@
 import json
-import pytest
-from pathlib import Path
-from unittest.mock import patch, MagicMock
-import numpy as np
-from api.index import review_contract, ReviewRequest, TEMP_DB_PATH
+from unittest.mock import Mock
 
-# Mock get_embed_fn to return a dummy function that returns a mock list of floats
-def mock_get_embed_fn():
-    return lambda text: [0.1] * 384
+from fastapi.testclient import TestClient
 
-@patch("api.index.get_embed_fn", side_effect=mock_get_embed_fn)
-def test_contract_clause_accumulation_success(mock_embed, sample_contract_text, mock_llm):
-    # Check current DB state
-    if TEMP_DB_PATH.exists():
-        try:
-            with open(TEMP_DB_PATH, "r", encoding="utf-8") as f:
-                initial_data = json.load(f)
-        except Exception:
-            initial_data = []
-    else:
-        initial_data = []
+from api import index
+from modules.rag_retriever import LegalDocument
 
-    # Call review contract endpoint
-    req = ReviewRequest(text=sample_contract_text, filename="test_contract.docx")
-    response = review_contract(req)
 
-    assert response["success"] is True
+def test_review_does_not_accumulate_private_contracts(monkeypatch, tmp_path, sample_contract_text):
+    path = tmp_path / "legal.json"
+    historical = LegalDocument(
+        "old-contract", "이전 계약서", "contract_clause", "이전 고객 계약 내용"
+    )
+    statute = LegalDocument("statute", "테스트 법령", "statute", "배상 책임 테스트 데이터")
+    original_db = json.dumps([vars(historical), vars(statute)], ensure_ascii=False)
+    path.write_text(original_db, encoding="utf-8")
+    monkeypatch.setattr(index, "TEMP_DB_PATH", path)
+    monkeypatch.setattr(index, "retriever_instance", None)
+    embed = Mock(return_value=[0.1] * 384)
+    monkeypatch.setattr(index, "get_embed_fn", lambda: embed)
+    monkeypatch.setattr("modules.db_connector.PostgresDBConnector", lambda: Mock(is_active=Mock(return_value=False)))
+    monkeypatch.setenv("LLM_MODE", "keyword")
 
-    # Check database file
-    assert TEMP_DB_PATH.exists()
-    with open(TEMP_DB_PATH, "r", encoding="utf-8") as f:
-        db_data = json.load(f)
+    with TestClient(index.app) as client:
+        response = client.post("/api/review", json={"text": sample_contract_text})
+        assert response.status_code == 200, response.text
+        assert response.json()["success"]
+        assert client.get("/api/db").json() == [vars(statute)]
 
-    # Find the accumulated clauses for this contract
-    accumulated_clauses = [
-        doc for doc in db_data 
-        if doc.get("source_type") == "contract_clause" and "test_contract.docx" in doc.get("source", "")
-    ]
-    
-    assert len(accumulated_clauses) > 0, "No accumulated contract clauses found in local JSON database."
-    
-    # Verify the structure of accumulated document
-    clause = accumulated_clauses[0]
-    assert clause["id"].startswith("clause_")
-    assert clause["source_type"] == "contract_clause"
-    assert "제" in clause["source"]
-    assert "조" in clause["source"]
-    assert "제" in clause["text"]
-    assert "조" in clause["text"]
-    assert "contract_clause" in clause["tags"]
+    assert path.read_text(encoding="utf-8") == original_db
+    embed.assert_any_call(statute.text)
+    assert all(historical.text not in call.args[0] for call in embed.call_args_list)
+
+
+def test_postgres_retriever_excludes_private_contracts(monkeypatch):
+    historical = LegalDocument("old-contract", "이전 계약서", "contract_clause", "이전 고객 계약 내용")
+    statute = LegalDocument("statute", "테스트 법령", "statute", "배상 책임 테스트 데이터")
+    db = Mock()
+    db.is_active.return_value = True
+    db.load_all_documents.return_value = [historical, statute]
+    monkeypatch.setattr(index, "retriever_instance", None)
+    monkeypatch.setattr("modules.db_connector.PostgresDBConnector", lambda: db)
+    embed = Mock(return_value=[0.1] * 384)
+    monkeypatch.setattr(index, "get_embed_fn", lambda: embed)
+
+    index.get_retriever()
+
+    embed.assert_called_once_with(statute.text)
+    db.upsert_documents.assert_not_called()

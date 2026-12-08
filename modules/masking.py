@@ -63,12 +63,20 @@ _COMPANY_RE = re.compile(
     rf"|{_NAME_CORE}\s*(?:Inc\.|LLC|Corp\.|Co\.,?\s*Ltd\.?){_PARTICLE_BOUNDARY}"
     r")"
 )
-# 한국 인물명 (spaCy 미설치 시): 성씨 + 이름(1~2글자), 조사 앞에서 종료
+# 비정형 한국 인물명은 세 글자로 제한하고, 두 글자 이름은 명시된 이름 항목에서 인식한다.
 _PERSON_RE = re.compile(
     r"(?<![가-힣])"
-    r"([김이박최정강조윤장임한오서신권황안송류전홍][가-힣]{1,2})"
+    r"([김이박최정강조윤장임한오서신권황안송류전홍][가-힣]{2})"
     r"(?=[이가을를은는으며다]|(?!\w))"
 )
+_LABELED_PERSON_RE = re.compile(
+    r"(?<![가-힣])(?P<label>"
+    r"(?:성명|이름|담당자|대표자|대표이사|대표|발주자|발주인|수급자|수급인|갑|을)[ \t]*[:：][ \t]*"
+    r"|(?:담당자|대표자|대표이사|대표|발주자|발주인|수급자|수급인)[ \t]+"
+    r")"
+    r"(?P<name>[가-힣]{2,4})(?![가-힣])"
+)
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -278,6 +286,10 @@ class MaskingEngine:
             original = match.group(1)
             return self._get_or_create_token("PERSON", original)
 
+        text = _LABELED_PERSON_RE.sub(
+            lambda match: match["label"] + self._get_or_create_token("PERSON", match["name"]),
+            text,
+        )
         return _PERSON_RE.sub(replace, text)
 
 

@@ -255,3 +255,11 @@ class TestMaskingEdgeCases:
         assert len(values) == len(set(values)), (
             f"mapping 값에 중복이 있습니다: {values}"
         )
+
+
+def test_regex_masks_short_names_in_party_labels():
+    text = "갑: 김준 / 수급인 이준 / 발주자 박진 / 수급자 최윤 / 대표 한결 / 계약 변경은 서면으로 한다."
+    result = MaskingEngine(use_spacy=False).mask(text)
+    assert set(result.mapping.values()) == {"김준", "이준", "박진", "최윤", "한결"}
+    assert "서면으로 한다." in result.masked_text
+    assert unmask_text(result.masked_text, result.mapping) == text
