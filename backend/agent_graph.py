@@ -47,7 +47,6 @@ class LegalScreeningPipeline:
     """
 
     def __init__(self) -> None:
-        self.masker = MaskingGuard()
         self.rag = HybridRAG()
         self.settings = get_settings()
         self.llm = get_llm_client()
@@ -69,9 +68,9 @@ class LegalScreeningPipeline:
     def mask_pii_node(self, state: AgentState) -> AgentState:
         logger.info("[Node: Masker] start")
         parsed = state["contract_parsed"]
-        masked = self.masker.mask(parsed)
-        state["contract_masked"] = masked
-        state["masking_map"] = self.masker.de_mask_map.copy()
+        masker = MaskingGuard()
+        state["contract_masked"] = masker.mask(parsed)
+        state["masking_map"] = masker.de_mask_map
         state["current_node"] = "masker"
         return state
 
@@ -81,7 +80,6 @@ class LegalScreeningPipeline:
             ctx = build_law_context(
                 state["contract_masked"],
                 state.get("issues") or None,
-                filename="screening_contract",
             )
             state["law_context"] = ctx.get("law_context", "")
             state["related_laws"] = ctx.get("related_laws", [])
@@ -342,9 +340,10 @@ class LegalScreeningPipeline:
 
     def demask_results_node(self, state: AgentState) -> AgentState:
         logger.info("[Node: Demasker] start")
-        self.masker.de_mask_map = state["masking_map"]
-        state["output_report"] = self.masker.unmask(state["final_report"])
-        state["output_email"] = self.masker.unmask(state["email_draft"])
+        masker = MaskingGuard()
+        masker.de_mask_map = state["masking_map"]
+        state["output_report"] = masker.unmask(state["final_report"])
+        state["output_email"] = masker.unmask(state["email_draft"])
         state["current_node"] = "demasker"
         return state
 

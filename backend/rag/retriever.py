@@ -5,28 +5,28 @@ from typing import Any
 
 from backend.config import get_settings
 from backend.law_client import get_law_summary, search_related_laws
-from backend.rag.chunking import chunk_document
 from backend.rag.status import get_rag_status
-from backend.rag.vector_store import (
-    COLLECTION_CONTRACT,
-    add_document_chunks,
-    search_similar_chunks,
-)
+from backend.rag.vector_store import search_similar_chunks
 
 logger = logging.getLogger(__name__)
+
+LAW_SEARCH_TOPICS = (
+    ("손해배상 책임 한도", ("손해배상", "책임 한도", "배상책임")),
+    ("납품 지연 지체상금", ("지체상금", "지연손해", "납품 지연")),
+    ("채무불이행 위약금", ("위약금", "위약벌")),
+    ("소프트웨어 지식재산권 저작권", ("지식재산권", "저작권", "소스코드", "특허권")),
+    ("용역 계약 해지 정산", ("해지", "해제", "정산")),
+    ("용역 검수 대금 지급", ("검수", "잔금", "하도급대금")),
+    ("용역 변경 추가 업무 대가", ("추가 업무", "추가 작업", "설계변경", "업무 범위")),
+    ("비밀유지 영업비밀", ("비밀유지", "영업비밀")),
+)
 
 
 def build_law_context(
     contract_text: str,
     issues: list[dict[str, Any]] | None = None,
-    *,
-    filename: str = "contract",
 ) -> dict[str, Any]:
-    """
-    Phase 3 - 법령·계약 맥락 수집 (semantic + Law API).
-    실패해도 빈 구조 반환.
-    """
-    issues = issues or []
+    """계약에서 파악한 일반 주제로 법령 근거를 검색한다."""
     enabled, chroma_status, _ = get_rag_status()
     settings = get_settings()
 
@@ -39,16 +39,18 @@ def build_law_context(
         "chroma_status": chroma_status,
     }
 
-    queries: list[str] = []
-    if issues:
-        for issue in issues[:5]:
-            queries.append(f"{issue.get('title', '')} {issue.get('description', '')}")
-    else:
-        queries.append(contract_text[:500])
+    context = " ".join(
+        f"{issue.get('title', '')} {issue.get('description', '')}"
+        for issue in (issues or [])[:5]
+    ) or contract_text
+    queries = [
+        topic for topic, keywords in LAW_SEARCH_TOPICS
+        if any(keyword in context for keyword in keywords)
+    ][:3]
 
     # 국가법령 API (항상 시도, local fallback 내장)
     seen_ids: set[str] = set()
-    for q in queries[:3]:
+    for q in queries:
         for law in search_related_laws(q, limit=2):
             lid = law.get("law_id", "")
             if lid in seen_ids:
@@ -58,28 +60,11 @@ def build_law_context(
             result["related_laws"].append({**law, "detail": summary.get("summary", "")})
 
     # Chroma semantic (rag_enabled일 때만)
-    if enabled:
+    if enabled and queries:
         try:
             result["rag_used"] = True
-            chunks = chunk_document(contract_text, source="contract", filename=filename)
-            chunk_dicts = [
-                {
-                    "text": c.text,
-                    "source": c.source,
-                    "filename": c.filename,
-                    "chunk_index": c.chunk_index,
-                }
-                for c in chunks
-            ]
-            if chunk_dicts:
-                add_document_chunks(chunk_dicts, collection_name=COLLECTION_CONTRACT)
-
-            for q in queries[:3]:
-                legal_hits = search_similar_chunks(q, top_k=2)
-                contract_hits = search_similar_chunks(
-                    q, top_k=2, collection_name=COLLECTION_CONTRACT
-                )
-                for hit in legal_hits + contract_hits:
+            for q in queries:
+                for hit in search_similar_chunks(q, top_k=2):
                     result["retrieved_chunks"].append(hit)
                     meta = hit.get("metadata", {})
                     result["retrieved_docs"].append({
