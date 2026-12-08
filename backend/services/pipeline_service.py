@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import cast
 
 from backend.agent_graph import LegalScreeningPipeline
-from backend.api.schemas import RetrievedDoc, RiskIssue, RiskLevel, ScreeningResult
+from backend.api.schemas import ClauseAnchor, OfficialLawEvidence, RetrievedDoc, RiskIssue, RiskLevel, ScreeningResult
 
 
 @lru_cache(maxsize=1)
@@ -42,7 +42,7 @@ def _build_recommendation(item: Mapping[str, object]) -> str:
 
     legal_basis = _as_optional_str(item.get("legal_basis") or item.get("legal_reference"))
     if legal_basis:
-        return f"관련 법령({legal_basis})에 맞게 조항을 조정하세요."
+        return f"관련 조문({legal_basis})의 적용 여부를 검토하세요."
 
     return "법무팀 검토 후 수정안을 확정하세요."
 
@@ -54,6 +54,8 @@ def _issue_from_dict(item: Mapping[str, object]) -> RiskIssue:
     replacement_clause = _as_optional_str(
         item.get("replacement_clause") or item.get("suggested_clause")
     )
+    evidence = item.get("law_evidence")
+    anchor = item.get("clause_anchor")
     return RiskIssue(
         id=str(item.get("id", "")),
         title=str(item.get("title", "")),
@@ -65,6 +67,8 @@ def _issue_from_dict(item: Mapping[str, object]) -> RiskIssue:
         legal_basis=_as_optional_str(item.get("legal_basis") or item.get("legal_reference")),
         legal_basis_text=_as_optional_str(item.get("legal_basis_text")),
         citations=citations,
+        clause_anchor=ClauseAnchor.model_validate(anchor) if anchor else None,
+        law_evidence=OfficialLawEvidence.model_validate(evidence) if evidence else None,
     )
 
 

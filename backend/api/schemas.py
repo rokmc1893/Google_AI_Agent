@@ -77,6 +77,16 @@ class ClauseAnchor(BaseModel):
     end_offset: int | None = None
 
 
+class OfficialLawEvidence(BaseModel):
+    law_name: str
+    article: str
+    title: str = ""
+    text: str
+    as_of: str
+    effective_on: str
+    url: str
+
+
 class RiskIssue(BaseModel):
     id: str
     title: str
@@ -89,6 +99,7 @@ class RiskIssue(BaseModel):
     legal_basis_text: str | None = None
     citations: list[str] = Field(default_factory=list)
     clause_anchor: ClauseAnchor | None = None
+    law_evidence: OfficialLawEvidence | None = None
 
 
 class ScreeningResult(BaseModel):

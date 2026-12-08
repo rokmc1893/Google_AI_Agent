@@ -1,3 +1,5 @@
+import type { OfficialLawEvidence } from '../api/client';
+
 export interface LegalRisk {
   id: string;
   clauseName: string;
@@ -7,6 +9,7 @@ export interface LegalRisk {
   originalText: string;
   recommendation: string;
   analysisDetail: string;
+  lawEvidence?: OfficialLawEvidence | null;
   remedyCost: 'High' | 'Medium' | 'Low';
 }
 

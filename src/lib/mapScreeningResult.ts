@@ -24,8 +24,8 @@ function mapIssue(issue: ScreeningResult['verified_issues'][number], index: numb
   const recommendation =
     issue.recommendation?.trim() ||
     (replacement ? '아래 대체 조항을 기준으로 수정을 검토하세요.' : '') ||
-    (basis
-      ? `관련 법령(${issue.legal_basis || '검토'})에 맞게 조항을 조정하세요.`
+    (issue.legal_basis
+      ? `관련 조문(${issue.legal_basis})의 적용 여부를 검토하세요.`
       : '법무팀 검토 후 수정안을 확정하세요.');
 
   return {
@@ -45,6 +45,7 @@ function mapIssue(issue: ScreeningResult['verified_issues'][number], index: numb
     ]
       .filter(Boolean)
       .join('\n'),
+    lawEvidence: issue.law_evidence,
     remedyCost: issue.risk_level === 'HIGH' ? 'High' : issue.risk_level === 'MEDIUM' ? 'Medium' : 'Low',
   };
 }

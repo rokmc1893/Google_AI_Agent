@@ -117,6 +117,16 @@ export interface ClauseAnchor {
   end_offset?: number | null;
 }
 
+export interface OfficialLawEvidence {
+  law_name: string;
+  article: string;
+  title: string;
+  text: string;
+  as_of: string;
+  effective_on: string;
+  url: string;
+}
+
 export interface RiskIssue {
   id: string;
   title: string;
@@ -129,6 +139,7 @@ export interface RiskIssue {
   legal_basis_text?: string | null;
   citations: string[];
   clause_anchor?: ClauseAnchor | null;
+  law_evidence?: OfficialLawEvidence | null;
 }
 
 export interface ScreeningResult {

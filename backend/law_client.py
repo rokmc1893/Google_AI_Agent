@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
+from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -15,6 +18,7 @@ LAW_SEARCH_URL = "https://www.law.go.kr/DRF/lawSearch.do"
 LAW_DETAIL_URL = "https://www.law.go.kr/DRF/lawService.do"
 TIMEOUT_SEC = 8.0
 MAX_RETRIES = 2
+LAW_MCP_URL = "https://www.law.go.kr/lawmcp"
 
 
 def _local_search(query: str, limit: int = 3) -> list[dict[str, Any]]:
@@ -160,6 +164,52 @@ def get_law_summary(law_id: str) -> dict[str, Any]:
         "summary": "파싱 가능한 법령 본문이 없습니다.",
         "source": "fallback",
     }
+
+
+def get_official_article(law_name: str, number: int, as_of: date) -> dict[str, str] | None:
+    payload = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "get_law_as_of_date",
+            "arguments": {"law_name": law_name, "no": number, "date": as_of.isoformat()},
+        },
+    }
+    headers = {"Accept": "application/json, text/event-stream", "Mcp-Protocol-Version": "2025-03-26"}
+    try:
+        response = httpx.post(LAW_MCP_URL, json=payload, headers=headers, timeout=5)
+        response.raise_for_status()
+        reply = response.json()
+        result = reply["result"]
+        if reply.get("id") != 1 or result.get("isError"):
+            return None
+        body = json.loads(result["content"][0]["text"])
+        article = body["조문_원문"]
+        article_id = f"제{number}조"
+        if (
+            body["법령명"] != law_name
+            or body["기준일"] != as_of.strftime("%Y%m%d")
+            or article["조문"] != article_id
+        ):
+            return None
+        effective_on = date.fromisoformat(article["시행일자"])
+        url = body["출처"]
+        source = urlsplit(url)
+        if effective_on > as_of or source.scheme != "https" or source.netloc not in {"www.law.go.kr", "law.go.kr"}:
+            return None
+        title = (article.get("제목") or "").strip()
+        heading = (article.get("본문") or "").strip()
+        paragraphs = [part["내용"].strip() for part in article.get("항") or []]
+        text = "\n".join(filter(None, [heading, *paragraphs]))
+        if not text or (not any(paragraphs) and heading.replace(" ", "") == f"{article_id}({title})".replace(" ", "")):
+            return None
+        return {
+            "law_name": law_name, "article": article_id, "title": title,
+            "effective_on": effective_on.isoformat(), "as_of": as_of.isoformat(), "url": url,
+            "text": text,
+        }
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        logger.info("[LawMCP] 공식 조문을 확인할 수 없습니다.")
+        return None
 
 
 if __name__ == "__main__":
