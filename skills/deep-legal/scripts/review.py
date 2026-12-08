@@ -1,10 +1,11 @@
 """계약서를 로컬에서 읽고 마스킹한 근거와 인용만 다룬다."""
 import argparse
 import json
+import logging
 import re
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 from xml.etree import ElementTree as ET
 
 
@@ -29,9 +30,15 @@ def mask(text, tokens=None):
     return text
 
 
-def read_sections(path):
+class DocumentLimitError(ValueError):
+    pass
+
+
+def read_sections(path, tokens=None):
+    if tokens is None:
+        tokens = {}
     if path.stat().st_size > 10 * 1024**2:
-        raise ValueError("10MB 이하의 파일을 지정하세요.")
+        raise DocumentLimitError("10MB 이하의 파일을 지정하세요.")
     ext = path.suffix.lower()
     sections = {}
     unread = []
@@ -49,7 +56,9 @@ def read_sections(path):
     elif ext == ".docx":
         with ZipFile(path) as archive:
             if sum(i.file_size for i in archive.infolist()) > 25 * 1024**2:
-                raise ValueError("압축 해제 크기를 초과했습니다.")
+                raise DocumentLimitError("압축 해제 크기를 초과했습니다.")
+            if "word/document.xml" not in archive.namelist():
+                raise ValueError("DOCX 본문이 없습니다.")
             root = ET.fromstring(archive.read("word/document.xml"))
         ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
         for n, para in enumerate(root.iter(ns + "p"), 1):
@@ -68,23 +77,64 @@ def read_sections(path):
                 unread.append(f"본문 문단 {n} 그림")
     elif ext == ".pdf":
         from pypdf import PdfReader
-        reader = PdfReader(path)
-        if reader.is_encrypted or len(reader.pages) > 50:
-            raise ValueError("암호화하지 않은 50쪽 이하 PDF를 지정하세요.")
-        for n, page in enumerate(reader.pages, 1):
-            value = page.extract_text() or ""
+        from pypdf.errors import PyPdfError
+
+        try:
+            reader = PdfReader(path)
+            if reader.is_encrypted:
+                raise ValueError("암호화되지 않은 PDF를 지정하세요.")
+            count = len(reader.pages)
+        except PyPdfError as exc:
+            raise ValueError("PDF를 읽을 수 없습니다.") from exc
+        if count > 50:
+            raise DocumentLimitError("50쪽 이하 PDF를 지정하세요.")
+        for n in range(1, count + 1):
+            try:
+                page = reader.pages[n - 1]
+                value = page.extract_text() or ""
+                has_images = bool(value.strip() and len(page.images))
+            except (PyPdfError, ValueError, NotImplementedError):
+                unread.append(f"{n}쪽")
+                continue
             if value.strip():
                 sections[f"{n}쪽"] = value
+                if has_images:
+                    unread.append(f"{n}쪽 이미지 영역")
             else:
                 unread.append(f"{n}쪽")
-            if value.strip() and len(page.images):
-                unread.append(f"{n}쪽 이미지 영역")
     else:
         raise ValueError("PDF, DOCX, TXT를 지원합니다.")
     if sum(map(len, sections.values())) > 200_000:
-        raise ValueError("추출한 글자 수가 20만 자를 초과했습니다.")
-    tokens = {}
+        raise DocumentLimitError("추출한 글자 수가 20만 자를 초과했습니다.")
     return {loc: mask(value, tokens) for loc, value in sections.items()}, unread
+
+
+def read_contract(paths):
+    if len(paths) == 1:
+        return read_sections(paths[0])
+    if len(paths) > 10:
+        raise ValueError("본문과 첨부를 합쳐 최대 10개 파일까지 검토할 수 있습니다.")
+    sections = {}
+    unread = []
+    tokens = {}
+    for index, path in enumerate(paths):
+        label = "본문" if index == 0 else f"첨부 {index}"
+        try:
+            document, unread_parts = read_sections(path, tokens)
+        except DocumentLimitError:
+            raise
+        except (ValueError, OSError, BadZipFile, ET.ParseError):
+            if index == 0:
+                raise
+            unread.append(f"{label} · 읽기 실패")
+            continue
+        sections.update((f"{label} · {location}", text) for location, text in document.items())
+        if not document and not unread_parts:
+            unread_parts = ["추출할 텍스트 없음"]
+        unread.extend(f"{label} · {location}" for location in unread_parts)
+    if sum(map(len, sections.values())) > 200_000:
+        raise ValueError("본문과 첨부에서 추출한 글자 수가 20만 자를 초과했습니다.")
+    return sections, unread
 
 
 def check(sections, citations):
@@ -97,11 +147,12 @@ def check(sections, citations):
 
 
 def main():
+    logging.getLogger("pypdf").setLevel(logging.CRITICAL + 1)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["extract", "verify"])
-    parser.add_argument("contract", type=Path)
+    parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args()
-    sections, unread = read_sections(args.contract)
+    sections, unread = read_contract(args.files)
     if args.action == "verify":
         check(sections, json.load(sys.stdin))
         print("인용 위치 확인 완료")

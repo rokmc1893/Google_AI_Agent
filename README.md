@@ -16,7 +16,7 @@ Deepgle Legal의 데이터 수집·정리와 프론트엔드·백엔드 개발�
 
 ## 수급사용 IT 외주계약 검토 스킬
 
-로컬 Python 실행이 가능한 에이전트에서 [스킬 안내](skills/deep-legal/SKILL.md)를 열고 “이 스킬로 지정한 로컬 파일을 수급사 관점에서 검토해 줘”라고 요청한다. PDF 처리에는 Python 패키지 `pypdf`가 필요하다. 이름·회사명 자동 마스킹은 일부 형식만 인식하므로 민감 문서에는 직접 익명화한 사본을 사용한다.
+로컬 Python 실행이 가능한 에이전트에서 [스킬 안내](skills/deep-legal/SKILL.md)를 열고 “이 스킬로 지정한 로컬 파일을 수급사 관점에서 검토해 줘”라고 요청한다. PDF 처리에는 [스킬의 PDF 의존성](skills/deep-legal/requirements.txt)이 필요하다. 본문과 별지는 파일 경로를 함께 전달하면 첨부 순번을 붙여 검토한다. 이름·회사명 자동 마스킹은 일부 형식만 인식하므로 민감 문서에는 직접 익명화한 사본을 사용한다.
 
 [가상 계약서](skills/deep-legal/examples/sample.txt)와 [기대 보고서](skills/deep-legal/examples/report.md)로 먼저 시험할 수 있다. 스킬에서 사용하는 파일 추출 명령은 다음과 같다.
 
@@ -166,8 +166,8 @@ backend/
 flowchart TD
   Upload[계약서 텍스트] --> Mask[마스킹]
   Mask --> LawCtx[retrieve_law_context]
-  LawCtx --> Chroma[Chroma semantic]
-  LawCtx --> LawAPI[법령 API / local DB]
+  LawCtx --> Chroma[Chroma 법령 인덱스 검색]
+  LawCtx --> LawAPI[고정 주제로 법령 API / local DB 검색]
   Chroma --> Ctx[law_context]
   LawAPI --> Ctx
   Ctx --> Screen[Gemini/규칙 스크리닝]

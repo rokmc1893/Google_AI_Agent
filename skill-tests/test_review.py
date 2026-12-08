@@ -78,3 +78,65 @@ class DocumentTest(unittest.TestCase):
         for bad in ([], [{"location":"줄 1","quote":"   "}], [{"location":"줄 1","quote":"60일"}]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 review.check(sections, bad)
+
+    def test_annexes_keep_distinct_locations_and_masking(self):
+        main = self.folder / "비공개-본문.txt"
+        annex = self.folder / "비공개-별지.txt"
+        main.write_text("주식회사 가나다는 별지 1에 따라 검수한다.", encoding="utf-8")
+        annex.write_text("주식회사 가나다는 10영업일 안에 검수한다.", encoding="utf-8")
+        sections, unread = review.read_contract([main, annex])
+        self.assertEqual(unread, [])
+        self.assertEqual(list(sections), ["본문 · 줄 1", "첨부 1 · 줄 1"])
+        self.assertIn("[회사_1]", sections["본문 · 줄 1"])
+        self.assertIn("[회사_1]", sections["첨부 1 · 줄 1"])
+        evidence = {"location": "첨부 1 · 줄 1", "quote": "10영업일 안에 검수한다."}
+        review.check(sections, [evidence])
+        with self.assertRaises(ValueError):
+            review.check(sections, [dict(evidence, location="본문 · 줄 1")])
+
+    def test_empty_annex_is_reported(self):
+        main = self.folder / "본문.txt"
+        annex = self.folder / "별지.txt"
+        main.write_text("별지에 검수 조건을 정한다.", encoding="utf-8")
+        annex.write_text(" ", encoding="utf-8")
+        _, unread = review.read_contract([main, annex])
+        self.assertEqual(unread, ["첨부 1 · 추출할 텍스트 없음"])
+
+    def test_masking_preserves_payment_rules(self):
+        phrase = "납품 10일 후, 1일당 0.3%, 책임 한도는 계약금액의 100%로 한다."
+        self.assertEqual(review.mask(phrase), phrase)
+
+    def test_corrupt_annex_does_not_discard_readable_main(self):
+        main = self.folder / "본문.txt"
+        annex = self.folder / "별지.docx"
+        main.write_text("잔금은 검수 후 지급한다.", encoding="utf-8")
+        annex.write_bytes(b"broken")
+        sections, unread = review.read_contract([main, annex])
+        self.assertEqual(sections, {"본문 · 줄 1": "잔금은 검수 후 지급한다."})
+        self.assertEqual(unread, ["첨부 1 · 읽기 실패"])
+
+    def test_oversized_annex_fails_entire_request(self):
+        main = self.folder / "본문.txt"
+        annex = self.folder / "별지.txt"
+        main.write_text("본문", encoding="utf-8")
+        with annex.open("wb") as file:
+            file.truncate(10 * 1024**2 + 1)
+        with self.assertRaisesRegex(ValueError, "10MB"):
+            review.read_contract([main, annex])
+
+    def test_pdf_keeps_readable_pages_when_one_page_fails(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from pypdf.errors import PdfReadError
+
+        file = self.folder / "부분손상.pdf"
+        file.touch()
+        pages = [
+            SimpleNamespace(extract_text=lambda: "검수는 10일 이내 진행한다.", images=[]),
+            SimpleNamespace(extract_text=Mock(side_effect=PdfReadError("손상 페이지"))),
+        ]
+        with patch("pypdf.PdfReader", return_value=SimpleNamespace(is_encrypted=False, pages=pages)):
+            self.assertEqual(
+                review.read_sections(file),
+                ({"1쪽": "검수는 10일 이내 진행한다."}, ["2쪽"]),
+            )
