@@ -3,20 +3,29 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Literal, TypedDict
 
 from backend.config import get_settings
 from backend.hybrid_rag import HybridRAG
+from backend.law_client import get_official_article
 from backend.llm_client import get_llm_client
 from backend.masking_guard import MaskingGuard
 from backend.prompts import (
     REPORT_EMAIL_SYSTEM,
     REPORT_EMAIL_USER,
-    SCREEN_ISSUES_GROUNDED_EXTRA,
     SCREEN_ISSUES_SYSTEM,
     SCREEN_ISSUES_USER,
 )
 from backend.rag.retriever import build_law_context
+
+PENALTY_TERMS = ("위약금", "지체상금")
+ARTICLE_HEADING = re.compile(r"(?m)^제\s*\d+\s*조(?:의\s*\d+)?")
+GENERATED_LAW_CLAIM = re.compile(
+    r"(?:[가-힣]*법(?:률)?|시행령|시행규칙)(?:[ *_`]*(?:의[ *_`]*)?제?[ *_`]*\d+[ *_`]*조|상(?=\W|$))"
+    r"|위법|불법|무효|대법원.{0,45}(?:판결|선고)"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +121,7 @@ class LegalScreeningPipeline:
              lambda line: any(k in line for k in ("지식재산권", "특허권")) and any(k in line for k in ("일방", "귀속", "이전")),
              "기존 기술과 새 결과물의 권리 귀속 범위를 확인하세요."),
             ("ISSUE_DELAY", "납품 지연 책임 확인", "MEDIUM",
-             lambda line: "지체상금" in line or "지연" in line,
+             lambda line: any(term in line for term in PENALTY_TERMS) or "지연" in line,
              "지연의 귀책 사유, 적용 요율과 상한을 확인하세요."),
             ("ISSUE_LIABILITY", "손해배상 한도 확인", "MEDIUM",
              lambda line: "손해배상" in line and "한도" not in masked,
@@ -131,10 +140,7 @@ class LegalScreeningPipeline:
             contract_masked=masked,
             law_context=law_context or "(법령 맥락 없음)",
         )
-        system = SCREEN_ISSUES_SYSTEM
-        if law_context.strip():
-            system += SCREEN_ISSUES_GROUNDED_EXTRA
-        data = self.llm.generate_json(system, user)
+        data = self.llm.generate_json(SCREEN_ISSUES_SYSTEM, user)
         issues = data.get("issues", [])
         if not isinstance(issues, list):
             raise ValueError("LLM 응답에 issues 배열이 없습니다.")
@@ -155,8 +161,6 @@ class LegalScreeningPipeline:
             if not entry["clause_text"].strip() or entry["clause_text"] not in masked:
                 entry["clause_text"] = ""
                 entry["description"] = "원문 인용 확인 필요. " + entry["description"]
-            if item.get("legal_reference"):
-                entry["legal_reference"] = str(item["legal_reference"])
             normalized.append(entry)
         return normalized
 
@@ -202,31 +206,44 @@ class LegalScreeningPipeline:
     def verify_with_sources_node(self, state: AgentState) -> AgentState:
         logger.info("[Node: Guardrail] start")
         issues = state["issues"]
-        retrieved_docs = state["retrieved_docs"]
-
+        contract = state["contract_masked"]
+        headings = list(ARTICLE_HEADING.finditer(contract))
+        as_of = datetime.now(ZoneInfo("Asia/Seoul")).date()
+        evidence = None
+        lookup_attempted = False
         verified = []
-        for issue in issues:
-            matched_doc = None
-            for doc in retrieved_docs:
-                keywords = doc.get("keywords") or []
-                if keywords and any(
-                    kw in issue["title"] or kw in issue["description"] for kw in keywords
-                ):
-                    matched_doc = doc
-                    break
-                if doc.get("clause") and doc["clause"] in issue.get("description", ""):
-                    matched_doc = doc
-                    break
+        for candidate in issues:
+            issue = dict(candidate)
+            issue.pop("legal_reference", None)
+            if GENERATED_LAW_CLAIM.search(issue["title"]):
+                issue["title"] = "계약 조건 확인"
+            if GENERATED_LAW_CLAIM.search(issue["description"]):
+                issue["description"] = "이 조항의 실무 영향과 조정할 조건을 직접 확인하세요."
 
-            if matched_doc:
-                issue["legal_basis"] = f"{matched_doc.get('category', 'RAG')} {matched_doc.get('clause', '')}"
-                issue["legal_basis_text"] = matched_doc.get("content", "")
-            elif issue.get("legal_reference"):
-                issue["legal_basis"] = "RAG/법령 맥락"
-                issue["legal_basis_text"] = issue["legal_reference"]
-            else:
-                issue["legal_basis"] = "사내 법무팀 검토 필요 (자체 지식기반)"
-                issue["legal_basis_text"] = "관련 국가 법령이 직접 조항에 매핑되지 않았으므로 사내 규정에 따라 정밀 검토 요망."
+            quote = issue["clause_text"]
+            start = contract.find(quote)
+            topic_text = quote
+            if quote and start >= 0 and start == contract.rfind(quote):
+                end = start + len(quote)
+                for index, heading in enumerate(headings):
+                    next_start = headings[index + 1].start() if index + 1 < len(headings) else len(contract)
+                    if heading.start() <= start < next_start and end <= next_start:
+                        issue["clause_anchor"] = {"heading": heading.group()}
+                        topic_text = contract[heading.start():next_start]
+                        break
+
+            issue["legal_basis_text"] = "법령 판단 보류. 공식 조문 또는 적용 조건 확인이 필요합니다."
+            if any(term in topic_text for term in PENALTY_TERMS):
+                if not lookup_attempted:
+                    evidence = get_official_article("민법", 398, as_of)
+                    lookup_attempted = True
+                if evidence:
+                    issue["law_evidence"] = evidence
+                    issue["legal_basis"] = f"{evidence['law_name']} {evidence['article']}"
+                    issue["legal_basis_text"] = (
+                        f"공식 참고 조문 · 조회 기준일 {evidence['as_of']} · 시행 {evidence['effective_on']}. "
+                        "계약에 적용되는지는 추가 확인이 필요합니다."
+                    )
             verified.append(issue)
 
         state["verified_issues"] = verified
@@ -234,21 +251,15 @@ class LegalScreeningPipeline:
         return state
 
     def _report_law_sections(self, state: AgentState) -> str:
-        lines = []
-        if state.get("related_laws"):
-            lines.append("## 관련 법령 (API/로컬DB)")
-            for law in state["related_laws"][:5]:
-                lines.append(f"- **{law.get('title')}**: {str(law.get('summary', ''))[:200]}")
-        if state.get("retrieved_chunks"):
-            lines.append("## RAG 검색 근거")
-            for ch in state["retrieved_chunks"][:5]:
-                lines.append(f"- (score={ch.get('score', 0):.2f}) {ch.get('content', '')[:200]}")
-        lines.append(
-            "## 신뢰도 안내\n"
-            "- 본 문서는 AI 1차 스크리닝 결과입니다.\n"
-            "- RAG·법령 API 근거는 참고용이며 최종 판단은 법무팀 검토가 필요합니다."
-        )
-        return "\n".join(lines)
+        lines = ["## 공식 법령 확인"]
+        for issue in state.get("verified_issues") or []:
+            anchor = (issue.get("clause_anchor") or {}).get("heading")
+            label = f"{anchor} · {issue['title']}" if anchor else issue["title"]
+            lines.append(f"- **{label}** {issue.get('legal_basis_text', '법령 판단 보류.')}")
+            if evidence := issue.get("law_evidence"):
+                lines.append(f"  - [{issue['legal_basis']}]({evidence['url']}) {evidence['title']}")
+                lines.append(f"  - 공식 조문 원문\n{evidence['text']}")
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def _generate_report_rules(self, state: AgentState) -> tuple[str, str]:
         issues = state["verified_issues"]
@@ -264,12 +275,12 @@ class LegalScreeningPipeline:
         ]
 
         for idx, issue in enumerate(issues, 1):
+            location = (issue.get("clause_anchor") or {}).get("heading", "조항 위치 확인 필요")
             report_lines.append(
                 f"{idx}. {issue['title']} (위험도: {issue['risk_level']})\n"
+                f"  - 계약서 위치: {location}\n"
                 f"  - 해당 조항: \"{issue['clause_text']}\"\n"
                 f"  - 위험 요소: {issue['description']}\n"
-                f"  - 법적 근거: {issue.get('legal_basis', 'N/A')}\n"
-                f"  - 근거 세부 조항: {issue.get('legal_basis_text', 'N/A')}\n"
             )
 
         email_lines = [
@@ -283,7 +294,7 @@ class LegalScreeningPipeline:
             email_lines.append(
                 f"- **{issue['title']} 관련:**\n"
                 f"  - 현재: \"{issue['clause_text']}\"\n"
-                f"  - 제안: 관계 법령({issue.get('legal_basis', 'N/A')})에 부합하도록 조정을 희망합니다."
+                f"  - 요청 사항: {issue['description']}"
             )
 
         email_lines.append(
@@ -292,22 +303,22 @@ class LegalScreeningPipeline:
         return "\n".join(report_lines), "\n".join(email_lines)
 
     def _generate_report_llm(self, state: AgentState) -> tuple[str, str]:
-        issues = state["verified_issues"]
-        user = REPORT_EMAIL_USER.format(
-            issues_json=json.dumps(issues, ensure_ascii=False, indent=2),
-            law_context=state.get("law_context", ""),
-            related_laws_json=json.dumps(
-                state.get("related_laws", []), ensure_ascii=False, indent=2
-            ),
-        )
+        report_fields = ("title", "risk_level", "clause_text", "description", "clause_anchor")
+        issues = [
+            {key: item[key] for key in report_fields if key in item}
+            for item in state["verified_issues"]
+        ]
+        user = REPORT_EMAIL_USER.format(issues_json=json.dumps(issues, ensure_ascii=False, indent=2))
         data = self.llm.generate_json(REPORT_EMAIL_SYSTEM, user)
         report = str(data.get("final_report", "")).strip()
         email = str(data.get("email_draft", "")).strip()
         if not report or not email:
             raise ValueError("LLM 보고서/이메일 필드 누락")
+        if GENERATED_LAW_CLAIM.search(report) or GENERATED_LAW_CLAIM.search(email):
+            raise ValueError("모델 초안에 확인되지 않은 법령 표현이 포함됐습니다.")
         extra = self._report_law_sections(state)
-        if "## 관련 법령" not in report and extra:
-            report = report + "\n\n---\n\n" + extra
+        if extra:
+            report = extra + "\n\n---\n\n" + report
         return report, email
 
     def generate_report_and_email_node(self, state: AgentState) -> AgentState:

@@ -1366,7 +1366,20 @@ export const Dashboard: React.FC = () => {
                     <Accordion>
                       <AccordionItem id="detail-analysis" trigger={koreanHeadings.analysisDetail}>
                         <div className="space-y-3.5 pt-1">
-                          <p className="text-sm leading-6 text-slate-600 font-medium select-text">{selectedRisk.analysisDetail}</p>
+                          <p className="whitespace-pre-line text-sm leading-6 text-slate-600 font-medium select-text">{selectedRisk.analysisDetail}</p>
+                          {selectedRisk.lawEvidence && (
+                            <div className="space-y-1 rounded-xl border border-slate-200 p-3 text-sm">
+                              <a
+                                className="font-semibold text-blue-700 underline"
+                                href={selectedRisk.lawEvidence.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {selectedRisk.lawEvidence.law_name} {selectedRisk.lawEvidence.article} 공식 원문
+                              </a>
+                              <p className="whitespace-pre-line text-slate-600">{selectedRisk.lawEvidence.text}</p>
+                            </div>
+                          )}
                           <div className="flex justify-between items-center bg-slate-50 border border-slate-200/50 p-3 rounded-xl text-xs">
                             <span className="font-bold text-slate-500">조치 난이도 및 비용:</span>
                             <Badge variant={
