@@ -27,8 +27,8 @@ sys.path.append(str(vercel_root))
 # Try importing the legalreview pipeline modules
 try:
     from modules.law_api_ingester import LawAPIClient, LawDataIngester
-    from modules.rag_retriever import HybridRetriever, LegalDocument, build_retriever_from_json
-    from modules.agent_pipeline import LegalReviewPipeline, RiskLevel, AgentState
+    from modules.rag_retriever import HybridRetriever, LegalDocument
+    from modules.agent_pipeline import AgentState, LegalReviewPipeline, RiskAnalyzer, RiskReport
     from modules.masking import mask_text, unmask_text
     from modules.parser import ContractParser
 except ImportError as e:
@@ -139,7 +139,7 @@ def deterministic_embed(text: str, dim: int = 1536) -> np.ndarray:
 def get_embed_fn() -> Any:
     """Returns OpenAI embeddings if API key is present, otherwise simple embedder."""
     api_key = os.getenv("OPENAI_API_KEY")
-    if api_key:
+    if api_key and os.getenv("LLM_MODE", "").strip().lower() != "keyword":
         try:
             from langchain_openai import OpenAIEmbeddings
             embed_model = OpenAIEmbeddings(
@@ -180,6 +180,13 @@ def get_embed_fn() -> Any:
         
     return local_embed
 
+def read_legal_reference_rows() -> list[dict]:
+    if not TEMP_DB_PATH.exists():
+        return []
+    with TEMP_DB_PATH.open(encoding="utf-8") as file:
+        return [row for row in json.load(file) if row.get("source_type") != "contract_clause"]
+
+
 # Global retriever instance
 retriever_instance: Optional[HybridRetriever] = None
 
@@ -191,17 +198,17 @@ def get_retriever() -> HybridRetriever:
             pg_db = PostgresDBConnector()
             if pg_db.is_active():
                 print("[PostgreSQL] 데이터베이스로부터 법령 정보를 로드하여 리트리버를 빌드합니다.")
-                docs = pg_db.load_all_documents()
+                docs = [doc for doc in pg_db.load_all_documents() if doc.source_type != "contract_clause"]
                 if not docs and ORIGINAL_DB_PATH.exists():
                     print("[PostgreSQL] 데이터가 비어 있어 초기 Fixture 데이터를 적재합니다.")
                     with open(ORIGINAL_DB_PATH, "r", encoding="utf-8") as f:
                         fixture_data = json.load(f)
-                    from modules.rag_retriever import LegalDocument
                     docs = [LegalDocument(**item) for item in fixture_data]
                     pg_db.upsert_documents(docs)
                 retriever_instance = HybridRetriever(documents=docs, embed_fn=get_embed_fn())
             else:
-                retriever_instance = build_retriever_from_json(TEMP_DB_PATH, get_embed_fn())
+                docs = [LegalDocument(**row) for row in read_legal_reference_rows()]
+                retriever_instance = HybridRetriever(documents=docs, embed_fn=get_embed_fn())
         except Exception as e:
             print(f"Error building retriever: {e}. Trying to rebuild with empty DB.")
             retriever_instance = HybridRetriever(documents=[], embed_fn=get_embed_fn())
@@ -239,11 +246,7 @@ def health_check():
 def get_db_contents():
     """Returns the list of all ingested documents in the RAG database."""
     try:
-        if TEMP_DB_PATH.exists():
-            with open(TEMP_DB_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data
-        return []
+        return read_legal_reference_rows()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database read error: {e}")
 
@@ -347,7 +350,6 @@ def ingest_data(req: IngestRequest):
             "documents": [fallback_doc.__dict__]
         }
 import os
-print(f"로드된 API 키 확인: {os.getenv('LAW_API_KEY')}") # 여기서 본인이 설정한 변수명으로 확인
 @app.post("/api/review")
 def review_contract(req: ReviewRequest):
     """
@@ -363,13 +365,10 @@ def review_contract(req: ReviewRequest):
         ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5")
         
-        # Determine LLM mode: openai, ollama, or keyword (default)
-        llm_mode = os.getenv("LLM_MODE", "keyword").lower()
-        if openai_api_key and llm_mode == "keyword":
-            llm_mode = "openai"
-        elif not openai_api_key and llm_mode == "openai":
+        llm_mode = (os.getenv("LLM_MODE") or ("openai" if openai_api_key else "keyword")).strip().lower()
+        if llm_mode == "openai" and not openai_api_key:
             llm_mode = "keyword"
-            
+
         use_llm = llm_mode in ("openai", "ollama")
         
         screening_llm = None
@@ -529,31 +528,21 @@ def review_contract(req: ReviewRequest):
                     run_keyword_screening = True
 
         if run_keyword_screening:
-            from run_review import keyword_screening, determine_overall_risk
-            keywords_res = keyword_screening(req.text, state.parsed_articles)
-            overall_risk = determine_overall_risk(keywords_res)
-            
-            from modules.agent_pipeline import ScreeningResult, RiskReport, RiskLevel
-            scr_results = [
-                ScreeningResult(
-                    article_ref=r["article_ref"],
-                    issue_description=r["issue"],
-                    risk_level=RiskLevel(r["risk_level"]),
-                    relevant_clause_ids=[]
-                ) for r in keywords_res
-            ]
-            
+            analyzer = RiskAnalyzer()
+            scr_results = analyzer.screen_keywords(state.parsed_articles, state.masked_text or "")
+            overall_risk = analyzer.determine_overall_risk(scr_results)
+
             sources = list({c["source"] for c in state.retrieved_clauses if c.get("source")})
             if not sources:
                 sources = ["검색된 법령 없음 - 직접 법무 검토 필요"]
                 
             summary = (
                 f"분석 결과 계약서에서 총 {len(scr_results)}건의 위험 조항이 감지되었습니다. (로컬 키워드 매칭 폴백 모드)\n"
-                f"종합 위험도 등급은 {overall_risk}입니다."
+                f"종합 위험도 등급은 {overall_risk.value}입니다."
             )
             
             state.risk_report = RiskReport(
-                overall_risk=RiskLevel(overall_risk),
+                overall_risk=overall_risk,
                 screening_results=scr_results,
                 sources=sources,
                 summary=summary,
@@ -591,45 +580,6 @@ def review_contract(req: ReviewRequest):
             
         unmasked_recs = [clean_and_unmask(rec) for rec in (report.recommendations or [])]
         final_summary = clean_and_unmask(report.summary)
-
-        # Accumulate parsed articles into database (isolated exceptions)
-        try:
-            if state.parsed_articles:
-                import hashlib
-                from modules.rag_retriever import LegalDocument
-                from modules.law_api_ingester import LawDataIngester
-                
-                def get_md5_hash(text: str) -> str:
-                    return hashlib.md5(text.encode("utf-8")).hexdigest()
-                    
-                filename = req.filename or "직접 입력 계약서"
-                new_docs = []
-                
-                for art in state.parsed_articles:
-                    art_number = art.get("number", 0)
-                    art_title = art.get("title", "")
-                    art_raw = art.get("raw_text", "").strip()
-                    
-                    clause_text = f"제{art_number}조 ({art_title})\n{art_raw}"
-                    doc_id = f"clause_{get_md5_hash(filename + '_art_' + str(art_number))}"
-                    
-                    new_docs.append(LegalDocument(
-                        id=doc_id,
-                        source=f"검토 계약서: {filename} 제{art_number}조 ({art_title})",
-                        source_type="contract_clause",
-                        text=clause_text,
-                        tags=["contract_clause", art_title]
-                    ))
-                
-                embed_fn = get_embed_fn()
-                embeddings = [np.array(embed_fn(doc.text), dtype=np.float32) for doc in new_docs]
-                
-                ingester = LawDataIngester(TEMP_DB_PATH)
-                ingester.save_to_json_db(new_docs, embeddings)
-                reload_retriever()
-                print(f"[Accumulation] Successfully accumulated {len(new_docs)} clauses from contract '{filename}'.")
-        except Exception as accum_err:
-            print(f"[Accumulation Error] Failed to save contract clauses to database: {accum_err}")
 
         return {
             "success": True,

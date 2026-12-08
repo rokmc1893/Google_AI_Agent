@@ -1,140 +1,103 @@
-# -*- coding: utf-8 -*-
-import os
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
-from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
-# Ensure environment variables are set for the test
-os.environ["OPENAI_API_KEY"] = "mock-openai-key"
-os.environ["LLM_MODE"] = "openai"
+from api import index
 
-from api.index import app
-from run_review import llm_screening
+
+CONTRACT = "제3조 (위약금) 수급사는 계약 불이행 시 계약금의 20%를 위약금으로 지급한다."
+SCREENING = "1. 제3조: 위약금 20% - 위험도 높음"
+REPORT = "[요약]\n위약금 조항 검토가 필요합니다.\n[권고사항]\n- 위약금 산정 기준을 확인하세요."
+
 
 @pytest.fixture
-def client():
-    return TestClient(app)
+def client(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-openai-key")
+    monkeypatch.setenv("LLM_MODE", "openai")
+    monkeypatch.setattr(index, "get_retriever", lambda: Mock(retrieve=Mock(return_value=[])))
+    return TestClient(index.app)
 
-def test_api_review_openai_fallback_to_ollama_success(client):
-    """
-    Test that if OpenAI raises a quota error, the API fallback to Ollama works
-    and successfully reviews the contract.
-    """
-    # Create two different mock ChatOpenAI objects
-    mock_openai = MagicMock()
-    # Mocking OpenAI to throw a quota exceeded error on invoke
-    mock_openai.invoke.side_effect = Exception("insufficient_quota: Quota exceeded (429)")
 
-    mock_ollama = MagicMock()
-    # Mocking Ollama to return a valid response
-    # For screening, it returns a list of issues
-    # For reporting, it returns a report summary and recommendations
-    mock_ollama.invoke.side_effect = [
-        MagicMock(content="1. 제3조 제1항: 위약금 20% - 위험도 높음"),  # screening response
-        MagicMock(content="[요약]\n본 계약서는 위험 조항이 포함되어 있습니다.\n\n[권고사항]\n- 제3조 제1항: 위약금 감액을 권고합니다.")  # reporting response
-    ]
+def install_llms(monkeypatch, openai_responses, ollama_responses):
+    openai = Mock()
+    openai.invoke.side_effect = openai_responses
+    ollama = Mock()
+    ollama.invoke.side_effect = ollama_responses
 
-    # Patch ChatOpenAI creation
-    # The first two calls (for screening and reporting) will return mock_openai
-    # The next calls (after fallback triggers) will return mock_ollama
-    call_count = 0
-    def chat_openai_side_effect(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if "base_url" in kwargs and "ollama" in kwargs.get("api_key", ""):
-            return mock_ollama
-        return mock_openai
+    def make_llm(**options):
+        return ollama if options.get("api_key") == "ollama" else openai
 
-    with patch("langchain_openai.ChatOpenAI", side_effect=chat_openai_side_effect):
-        response = client.post(
-            "/api/review",
-            json={
-                "text": "제1조 (목적) 이 계약은... 제3조 (위약금) 을은 계약을 불이행할 시 병에게 위약금 20%를 지급한다.",
-                "filename": "test_contract.docx"
-            }
-        )
-        assert response.status_code == 200
-        json_data = response.json()
-        assert json_data["success"] is True
-        # Verify it successfully used Ollama outputs
-        assert "위약금 감액" in str(json_data["report"])
-        assert "로컬 키워드 매칭 폴백 모드" not in json_data["report"]["summary"]
+    monkeypatch.setattr("langchain_openai.ChatOpenAI", make_llm)
+    return openai, ollama
 
-def test_api_review_openai_and_ollama_fail_fallback_to_keywords(client):
-    """
-    Test that if both OpenAI and Ollama fail, it falls back to keyword-based screening.
-    """
-    mock_openai = MagicMock()
-    mock_openai.invoke.side_effect = Exception("insufficient_quota: Quota exceeded (429)")
 
-    mock_ollama = MagicMock()
-    mock_ollama.invoke.side_effect = Exception("Ollama connection refused (500)")
+def request_review(client):
+    response = client.post("/api/review", json={"text": CONTRACT})
+    assert response.status_code == 200, response.text
+    assert response.json()["success"]
+    return response.json()["report"]
 
-    def chat_openai_side_effect(*args, **kwargs):
-        if "base_url" in kwargs and "ollama" in kwargs.get("api_key", ""):
-            return mock_ollama
-        return mock_openai
 
-    with patch("langchain_openai.ChatOpenAI", side_effect=chat_openai_side_effect):
-        response = client.post(
-            "/api/review",
-            json={
-                "text": "제1조 (목적) 이 계약은... 제3조 (위약금) 을은 계약을 불이행할 시 병에게 위약금 20%를 지급한다.",
-                "filename": "test_contract.docx"
-            }
-        )
-        assert response.status_code == 200
-        json_data = response.json()
-        assert json_data["success"] is True
-        # Verify it fell back to local keyword screening
-        assert "로컬 키워드 매칭 폴백 모드" in json_data["report"]["summary"]
+def test_openai_screening_failure_switches_to_ollama(client, monkeypatch):
+    openai, ollama = install_llms(
+        monkeypatch, [RuntimeError("429 quota")],
+        [SimpleNamespace(content=SCREENING), SimpleNamespace(content=REPORT)],
+    )
+    report = request_review(client)
+    assert openai.invoke.call_count == 1
+    assert ollama.invoke.call_count == 2
+    assert "산정 기준" in report["recommendations"][0]
+    assert report["overall_risk"] == "HIGH"
 
-def test_run_review_cli_fallback_to_ollama_success():
-    """
-    Test that the CLI tool's llm_screening falls back to Ollama when OpenAI raises quota error.
-    """
-    mock_openai = MagicMock()
-    mock_openai.invoke.side_effect = Exception("429 rate limit exceeded")
 
-    mock_ollama = MagicMock()
-    mock_ollama.invoke.return_value = MagicMock(content="제3조 제1항 | HIGH | 위약금 비율 20% 과다 | 민법 제398조")
+def test_openai_reporting_failure_switches_to_ollama(client, monkeypatch):
+    openai, ollama = install_llms(
+        monkeypatch, [SimpleNamespace(content=SCREENING), RuntimeError("429 quota")],
+        [SimpleNamespace(content=REPORT)],
+    )
+    report = request_review(client)
+    assert openai.invoke.call_count == 2
+    assert ollama.invoke.call_count == 1
+    assert "산정 기준" in report["recommendations"][0]
 
-    def chat_openai_side_effect(*args, **kwargs):
-        if "base_url" in kwargs and "ollama" in kwargs.get("api_key", ""):
-            return mock_ollama
-        return mock_openai
 
-    with patch("langchain_openai.ChatOpenAI", side_effect=chat_openai_side_effect):
-        results, overall = llm_screening(
-            articles=[{"number": 3, "title": "위약금", "raw_text": "을은 위약금 20%를 지급한다."}],
-            retrieved_clauses=[],
-            api_key="mock-openai-key"
-        )
-        assert results is not None
-        assert overall == "HIGH"
-        assert results[0]["article_ref"] == "제3조 제1항"
-        assert "위약금 비율 20% 과다" in results[0]["issue"]
+def test_both_models_fail_then_use_keyword_screening(client, monkeypatch):
+    _, ollama = install_llms(monkeypatch, [RuntimeError("429 quota")], [RuntimeError("connection refused")])
+    report = request_review(client)
+    assert ollama.invoke.call_count == 1
+    assert "로컬 키워드 매칭 폴백 모드" in report["summary"]
+    assert any(item["article_ref"] == "제3조" for item in report["screening_results"])
 
-def test_run_review_cli_and_ollama_fail_fallback_to_keywords():
-    """
-    Test that if both OpenAI and Ollama fail in the CLI, it returns None, None (forcing keyword fallback).
-    """
-    mock_openai = MagicMock()
-    mock_openai.invoke.side_effect = Exception("429 rate limit exceeded")
 
-    mock_ollama = MagicMock()
-    mock_ollama.invoke.side_effect = Exception("Connection error to local Ollama")
+def test_keyword_mode_does_not_call_models(client, monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "keyword")
+    openai, ollama = install_llms(monkeypatch, [], [])
+    report = request_review(client)
+    assert "로컬 키워드 매칭 폴백 모드" in report["summary"]
+    openai.invoke.assert_not_called()
+    ollama.invoke.assert_not_called()
 
-    def chat_openai_side_effect(*args, **kwargs):
-        if "base_url" in kwargs and "ollama" in kwargs.get("api_key", ""):
-            return mock_ollama
-        return mock_openai
 
-    with patch("langchain_openai.ChatOpenAI", side_effect=chat_openai_side_effect):
-        results, overall = llm_screening(
-            articles=[{"number": 3, "title": "위약금", "raw_text": "을은 위약금 20%를 지급한다."}],
-            retrieved_clauses=[],
-            api_key="mock-openai-key"
-        )
-        assert results is None
-        assert overall is None
+def test_keyword_mode_detects_contract_topic_in_article_title(client, monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "keyword")
+    response = client.post(
+        "/api/review",
+        json={"text": "제3조 (경업금지) 계약 종료일부터 24개월 동안 동일한 서비스를 제공할 수 없다."},
+    )
+    assert response.status_code == 200, response.text
+    actual = response.json()["report"]["screening_results"]
+    assert [(issue["article_ref"], issue["risk_level"]) for issue in actual] == [("제3조", "MEDIUM")]
+
+
+def test_keyword_mode_uses_local_embeddings_even_with_openai_key(monkeypatch):
+    remote_embeddings = Mock()
+    monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", remote_embeddings)
+    monkeypatch.setattr(index._embedding_cache, "get", lambda *_: None)
+    monkeypatch.setattr(index._embedding_cache, "set", lambda *_: None)
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-openai-key")
+    monkeypatch.setenv("LLM_MODE", "keyword")
+
+    assert len(index.get_embed_fn()("검수")) == 384
+    remote_embeddings.assert_not_called()

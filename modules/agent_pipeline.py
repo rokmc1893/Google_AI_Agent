@@ -92,12 +92,30 @@ class RiskAnalyzer:
     [Refactor] LLM 출력 포맷이 변경되어도 여기서만 수정하면 됩니다.
     """
 
-    # 위험 키워드 → 위험도 매핑 (LLM 미사용 시 폴백)
-    _RISK_KEYWORDS: dict[RiskLevel, list[str]] = {
-        RiskLevel.HIGH: ["위약금", "손해배상", "전액 반환", "무효", "일방적"],
-        RiskLevel.MEDIUM: ["재협상", "검토", "제한", "의무"],
-        RiskLevel.LOW: ["협의", "통보", "일반"],
-    }
+    _KEYWORD_CHECKS = (
+        (("위약금", "지체상금", "손해배상"), RiskLevel.MEDIUM, "배상 산정 기준, 귀책 사유와 상한을 확인하세요."),
+        (("전액 반환", "모두 반환", "전부 반환"), RiskLevel.HIGH, "전액 반환 조건과 기성분 정산 범위를 확인하세요."),
+        (("일방적", "갑의 재량", "갑이 결정", "갑의 판단"), RiskLevel.HIGH, "당사자 한쪽의 권한과 행사 조건을 확인하세요."),
+        (("비밀유지", "기밀", "영업비밀"), RiskLevel.MEDIUM, "비밀유지 대상과 적용 기간을 확인하세요."),
+        (("지식재산", "저작권", "특허", "모든 권리"), RiskLevel.MEDIUM, "기존 기술과 신규 결과물의 권리 귀속을 확인하세요."),
+        (("자동 연장", "자동 갱신", "묵시적 갱신"), RiskLevel.MEDIUM, "갱신 거절과 해지 통지 기한을 확인하세요."),
+        (("면책", "책임 없음", "책임을 지지"), RiskLevel.MEDIUM, "면책 범위와 예외를 확인하세요."),
+        (("경업금지", "경쟁 금지", "동종업계"), RiskLevel.MEDIUM, "업종 제한 범위와 기간을 확인하세요."),
+        (("지연이자", "연체이자"), RiskLevel.LOW, "적용 이율과 부과 시작일을 확인하세요."),
+    )
+
+    def screen_keywords(self, articles: list[dict[str, Any]], text: str) -> list[ScreeningResult]:
+        """확인할 계약 쟁점을 실제로 일치한 조항에 연결한다."""
+        sections = [
+            (f"제{article['number']}조", f"{article.get('title', '')} {article.get('raw_text', '')}")
+            for article in articles
+        ] or [("계약서 본문", text)]
+        return [
+            ScreeningResult(article_ref=reference, issue_description=message, risk_level=level)
+            for reference, clause in sections
+            for keywords, level, message in self._KEYWORD_CHECKS
+            if any(keyword in clause for keyword in keywords)
+        ]
 
     def parse_llm_output(
         self,
